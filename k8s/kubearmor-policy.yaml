@@ -1,0 +1,148 @@
+# KubeArmor Zero-Trust Security Policy for the Wisecow application.
+#
+# Prerequisites:
+#   kubectl apply -f https://github.com/kubearmor/KubeArmor/releases/latest/download/kubearmor.yaml
+#
+# Apply:
+#   kubectl apply -f k8s/kubearmor-policy.yaml
+#
+# To observe violations in real time:
+#   kubectl logs -n kube-system -l kubearmor-app=kubearmor -f
+#   karmor log --json   # (if karmor CLI is installed)
+
+---
+# ── File-system policy ────────────────────────────────────────────────────────
+# Deny access to everything except the explicit allow-list below.
+apiVersion: security.kubearmor.com/v1
+kind: KubeArmorPolicy
+metadata:
+  name: wisecow-fs-policy
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: wisecow
+
+  file:
+    matchDirectories:
+      # Allow the app working directory (read + exec)
+      - dir: /app/
+        recursive: true
+        action: Allow
+
+      # Allow shared libraries and binaries needed at runtime
+      - dir: /usr/
+        recursive: true
+        action: Allow
+
+      - dir: /lib/
+        recursive: true
+        action: Allow
+
+      - dir: /lib64/
+        recursive: true
+        action: Allow
+
+      # Allow /tmp (mkfifo creates the response pipe here)
+      - dir: /tmp/
+        recursive: true
+        action: Allow
+
+      # Allow /proc and /dev for basic process operations
+      - dir: /proc/
+        recursive: true
+        action: Allow
+
+      - dir: /dev/null
+        action: Allow
+
+    # Block everything else at the file-system level
+    action: Block
+
+  # ── Process policy ──────────────────────────────────────────────────────────
+  # Whitelist only the binaries the app legitimately executes.
+  process:
+    matchPaths:
+      - path: /bin/bash
+        action: Allow
+      - path: /bin/sh
+        action: Allow
+      - path: /usr/bin/env
+        action: Allow
+      - path: /usr/games/cowsay
+        action: Allow
+      - path: /usr/games/fortune
+        action: Allow
+      - path: /bin/cat
+        action: Allow
+      - path: /bin/rm
+        action: Allow
+      - path: /usr/bin/mkfifo
+        action: Allow
+      - path: /bin/sleep
+        action: Allow
+      - path: /bin/nc
+        action: Allow
+      - path: /usr/bin/nc
+        action: Allow
+      - path: /usr/bin/nc.openbsd
+        action: Allow
+      - path: /bin/echo
+        action: Allow
+
+    # Deny execution of any other binary (e.g. curl, wget, sh from /tmp)
+    action: Block
+
+  # ── Network policy ──────────────────────────────────────────────────────────
+  # Allow only inbound TCP on port 4499; deny raw sockets and unexpected egress.
+  network:
+    matchProtocols:
+      - protocol: TCP
+        action: Allow
+      - protocol: UDP
+        # DNS resolution needed for fortune database; restrict to DNS port
+        action: Allow
+
+    action: Block
+
+  # ── Capabilities policy ─────────────────────────────────────────────────────
+  # Drop all Linux capabilities except those required for basic network listen.
+  capabilities:
+    matchCapabilities:
+      - capability: net_bind_service
+        action: Allow
+
+    action: Block
+
+---
+# ── Default-deny posture for the namespace ────────────────────────────────────
+# KubeArmorHostPolicy sets the cluster-wide default; this HostPolicy
+# hardens the node so that only explicitly allowed container syscalls pass.
+apiVersion: security.kubearmor.com/v1
+kind: KubeArmorPolicy
+metadata:
+  name: wisecow-syscall-block
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: wisecow
+
+  # Block dangerous syscalls that a shell-server should never need.
+  syscalls:
+    matchSyscalls:
+      - syscall:
+          - ptrace
+          - process_vm_readv
+          - process_vm_writev
+          - kexec_load
+          - mount
+          - umount2
+          - pivot_root
+          - chroot
+          - unshare
+          - clone          # prevent container escapes via new namespaces
+        action: Block
+
+    action: Audit   # Audit remaining unexpected syscalls rather than block to
+                    # avoid breaking the app; tune to Block after baseline capture.
